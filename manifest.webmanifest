@@ -1,0 +1,16 @@
+{
+  "name": "FORCE 113 隨身中樞",
+  "short_name": "FORCE 113",
+  "description": "FORCE 蘭陽 113 隨身飲食拍照 AI 記帳、五人教練團與課表（免費雲端接力版）",
+  "start_url": "./index.html",
+  "display": "standalone",
+  "background_color": "#0f172a",
+  "theme_color": "#0f172a",
+  "icons": [
+    {
+      "src": "./icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml"
+    }
+  ]
+}
