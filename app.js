@@ -5,9 +5,18 @@
 
 if ('serviceWorker' in navigator) {
   window.addEventListener('load', () => {
+    let reloaded = false;
+    navigator.serviceWorker.addEventListener('controllerchange', () => {
+      if (!reloaded) {
+        reloaded = true;
+        window.location.reload();
+      }
+    });
     navigator.serviceWorker.register('./sw.js').then((r) => r.update().catch(() => {})).catch(() => {});
   });
 }
+
+const APP_BUILD_TAG = 'v1.5 (含原圖同步)';
 
 const GITHUB_API = 'https://api.github.com';
 const MODELS = ['gemini-3-flash-preview', 'gemini-2.5-flash', 'gemini-3.5-flash', 'gemini-3.5-flash-lite', 'gemini-3.1-flash-lite'];
@@ -60,9 +69,23 @@ let selectedDate = todayIso();
 let syncing = false;
 let lastSyncAt = pcState?.exported_at || '';
 
+function defaultMealTypeByHour() {
+  const h = new Date().getHours();
+  if (h < 11) return '早餐';
+  if (h < 14) return '午餐';
+  if (h < 17) return '下午點心';
+  return '晚餐';
+}
+
+const BANQUET_PRESETS = [
+  { label: '🍽️ 合菜/聚餐七分飽', desc: '聚餐／合菜（約七分飽粗估）', kcal: '750', c: '65', p: '38', f: '36', note: '中式合菜免拍照粗估（七分飽）：偏中油，晚餐補低脂蛋白即可' },
+  { label: '🍻 家庭合菜大餐', desc: '家庭合菜大餐（約八九分飽粗估）', kcal: '1150', c: '95', p: '52', f: '58', note: '中式合菜免拍照粗估（大餐八九分飽）：油脂與碳水充足，晚上補乳清/豆漿拉高蛋白' },
+  { label: '🍰 吃到飽/超飽大餐', desc: '吃到飽／超飽聚餐（粗估）', kcal: '1550', c: '140', p: '65', f: '76', note: '大型聚餐粗估：靠整週累計制自動消化，隔天維持正常課表不需節食補償' },
+];
+
 // Meal photo / AI estimator state
 let mealForm = {
-  meal_type: '午餐',
+  meal_type: defaultMealTypeByHour(),
   description: '',
   kcal: '',
   carbs_g: '',
@@ -99,13 +122,13 @@ function toast(msg) {
   window.__toastTimer = setTimeout(() => { el.style.display = 'none'; }, 3200);
 }
 
-function ghHeaders() {
-  return {
+function ghHeaders(withBody = false) {
+  const h = {
     Authorization: `Bearer ${cfg.githubToken.trim()}`,
     Accept: 'application/vnd.github+json',
-    'X-GitHub-Api-Version': '2022-11-28',
-    'Content-Type': 'application/json',
   };
+  if (withBody) h['Content-Type'] = 'application/json';
+  return h;
 }
 
 function updateHeaderUI() {
@@ -133,7 +156,7 @@ function updateHeaderUI() {
 }
 
 async function pushPhoneQueueToGist() {
-  if (!cfg.gistId || !cfg.githubToken) return false;
+  if (!cfg.gistId || !cfg.githubToken) return { ok: false, err: '尚未設定 Gist' };
   const payload = {
     files: {
       'phone_queue.json': {
@@ -143,10 +166,18 @@ async function pushPhoneQueueToGist() {
   };
   const resp = await fetch(`${GITHUB_API}/gists/${encodeURIComponent(cfg.gistId.trim())}`, {
     method: 'PATCH',
-    headers: ghHeaders(),
+    headers: ghHeaders(true),
     body: JSON.stringify(payload),
   });
-  return resp.ok;
+  if (!resp.ok) {
+    let msg = `HTTP ${resp.status}`;
+    try {
+      const d = await resp.json();
+      if (d?.message) msg += ` (${d.message})`;
+    } catch {}
+    return { ok: false, err: msg };
+  }
+  return { ok: true, err: '' };
 }
 
 async function syncCloud(silent = false) {
@@ -178,9 +209,16 @@ async function syncCloud(silent = false) {
     const acked = new Set(pcState?.synced_tx_ids || []);
     let mergedMap = new Map();
     const pqFile = files['phone_queue.json'];
-    if (pqFile && pqFile.content) {
+    let pqContent = pqFile?.content || '';
+    if (pqFile?.truncated && pqFile.raw_url) {
       try {
-        const parsed = JSON.parse(pqFile.content);
+        const rawResp = await fetch(pqFile.raw_url, { cache: 'no-store' });
+        if (rawResp.ok) pqContent = await rawResp.text();
+      } catch {}
+    }
+    if (pqContent) {
+      try {
+        const parsed = JSON.parse(pqContent);
         for (const op of (parsed.operations || [])) {
           if (op.client_tx_id && !acked.has(op.client_tx_id)) mergedMap.set(op.client_tx_id, op);
         }
@@ -221,10 +259,10 @@ async function addPhoneOp(action_type, payload, preview) {
   updateHeaderUI();
   render();
   try {
-    const ok = await pushPhoneQueueToGist();
-    toast(ok ? '✅ 已記帳並同步至雲端（回電腦自動入庫）' : '🟠 已暫存手機，連上網後按右上「☁️ 同步」即可上傳');
-  } catch {
-    toast('🟠 目前無網路，已安全暫存於手機本機！');
+    const res = await pushPhoneQueueToGist();
+    toast(res.ok ? '✅ 已記帳並同步至雲端（回電腦自動入庫）' : `🟠 已暫存手機，上傳失敗：${res.err}`);
+  } catch (e) {
+    toast(`🟠 已安全暫存手機（${e?.message || '離線中'}），連上網按右上「☁️ 同步」即可上傳`);
   }
 }
 
@@ -291,6 +329,26 @@ function getDayNutrition(dateIso) {
     }
   }
   return { target, meals: allMeals, consumed, remaining, hydration: { water_ml, target_ml: baseHyd.target_ml || 2500, electrolyte_tabs } };
+}
+
+async function makeSyncThumbBase64(dataUrl) {
+  if (!dataUrl) return '';
+  return new Promise((resolve) => {
+    const img = new Image();
+    img.onerror = () => resolve('');
+    img.onload = () => {
+      let w = img.width, h = img.height, max = 640;
+      if (w > max || h > max) {
+        if (w >= h) { h = Math.round((h * max) / w); w = max; }
+        else { w = Math.round((w * max) / h); h = max; }
+      }
+      const c = document.createElement('canvas'); c.width = w; c.height = h;
+      c.getContext('2d').drawImage(img, 0, 0, w, h);
+      const outUrl = c.toDataURL('image/jpeg', 0.68);
+      resolve(outUrl.split(',')[1] || '');
+    };
+    img.src = dataUrl;
+  });
 }
 
 async function resizeImage(file) {
@@ -366,12 +424,13 @@ async function estimateMealWithAI() {
     if (mealForm.protein_g) known.push(`蛋白質=${mealForm.protein_g} g`);
     if (mealForm.fat_g) known.push(`脂肪=${mealForm.fat_g} g`);
 
-    const prompt = `你是台灣運動營養師，服務一位正在備戰 113 公里鐵人三項（減脂保肌、注意台灣外食油脂）的選手。
+    const prompt = `你是客觀中性的台灣運動營養師（手機端初估；同步回電腦後會再看原圖覆核），服務一位備戰 113 鐵人三項的選手。
 請分析這份餐點（餐次：${mealForm.meal_type}，選手備註：${mealForm.description || '無'}，選手已確認數值：${known.join('、') || '無'}）。
-嚴格規則：
-1. 若選手已提供某項數值，最終總計必須尊重該數值。
-2. 台灣外食（便當、麵攤、自助餐）請務必務實估算烹調用油，不要低估脂肪。
-3. 請只回傳合法 JSON：
+嚴格客觀規則（絕不可為了怕低估而憑空灌油！）：
+1. 若選手有提供包裝標示（例如 40/2/5）或明確說沒喝湯／清湯自煮，必須嚴格尊重，不可額外灌入 10g 烹調油！
+2. 沒寫「五花肉／培根／美乃滋／沙茶」時，一律以中性一般瘦肉片／清澈和風醬／醬油估算，絕不腦補最油版本！
+3. 台灣常見食物校準基準：麵條只寫克數預設「乾重」(100g≈350kcal/C72/P12/F1.2)；雞胸預設「生鮮去皮」(100g≈110kcal/P23/F1.5)；自煮小豆皮預設「風乾非油炸」(18g≈75kcal/P8.5/F3.5)；迷你小可頌~30g(≈130kcal/F7)；無糖豆漿豆花1小碗僅約105kcal/P7.5/F3.5；清湯小火鍋(沒喝湯、薄肉片+少料+菜)整鍋約380–440kcal/F16–22g；和風醬1茶匙僅~0.5–1g油。
+4. 請只回傳合法 JSON：
 {
   "description": "簡短精準的中文餐點名稱",
   "kcal": 550,
@@ -409,26 +468,55 @@ async function estimateMealWithAI() {
   }
 }
 
+function applyBanquetPreset(idx) {
+  const b = BANQUET_PRESETS[idx];
+  if (!b) return;
+  mealForm.description = b.desc;
+  mealForm.kcal = b.kcal;
+  mealForm.carbs_g = b.c;
+  mealForm.protein_g = b.p;
+  mealForm.fat_g = b.f;
+  mealForm.notes = b.note;
+  mealForm.usedAi = true;
+  render();
+  toast(`✅ 已帶入「${b.label}」粗估，可直接按「確認記帳」或微調！`);
+}
+
 async function saveMealFromForm() {
+  const hasAnyNum = Boolean(
+    String(mealForm.kcal).trim() ||
+    String(mealForm.carbs_g).trim() ||
+    String(mealForm.protein_g).trim() ||
+    String(mealForm.fat_g).trim()
+  );
+
+  // Guard against accidental 0-kcal logs when user typed food name without tapping AI estimate first!
+  if (!hasAnyNum) {
+    if (!mealForm.imgBase64 && !mealForm.description.trim()) {
+      toast('請先拍照、輸入餐點名稱，或點選合菜快速粗估！');
+      return;
+    }
+    toast('🤖 偵測到你沒填熱量，先自動幫你用 AI 估算...');
+    await estimateMealWithAI();
+    return;
+  }
+
   const k = parseFloat(mealForm.kcal);
   const c = parseFloat(mealForm.carbs_g || '0');
   const p = parseFloat(mealForm.protein_g || '0');
   const f = parseFloat(mealForm.fat_g || '0');
-  if (Number.isNaN(k) && !mealForm.description.trim()) {
-    toast('請先按「🤖 AI 估營養素」或自行填入熱量與餐點名稱！');
-    return;
-  }
-  const finalK = Number.isNaN(k) ? Math.round(c * 4 + p * 4 + f * 9) : k;
+  const finalK = Number.isNaN(k) ? Math.round((Number.isNaN(c) ? 0 : c) * 4 + (Number.isNaN(p) ? 0 : p) * 4 + (Number.isNaN(f) ? 0 : f) * 9) : k;
   const desc = mealForm.description.trim() || `${mealForm.meal_type}（手機紀錄）`;
   const hm = nowHm();
   const src = mealForm.usedAi ? 'ai_estimate' : 'user';
+  const syncPhotoB64 = mealForm.imgDataUrl ? await makeSyncThumbBase64(mealForm.imgDataUrl) : '';
   await addPhoneOp(
     'manual_meal',
     {
       meal_date: selectedDate,
       meal_type: mealForm.meal_type,
       logged_time: hm,
-      context: mealForm.usedAi ? '手機拍照 AI 估算同步' : '手機手動記帳同步',
+      context: mealForm.usedAi ? '手機 AI 初估（待電腦二次覆核）' : '手機手動記帳同步',
       description: desc,
       kcal: finalK,
       carbs_g: Number.isNaN(c) ? 0 : c,
@@ -438,6 +526,7 @@ async function saveMealFromForm() {
       carbs_source: src,
       protein_source: src,
       fat_source: src,
+      image_base64: syncPhotoB64 || undefined,
       dietitian_notes: mealForm.notes || '手機隨身記帳並自動雲端接力同步',
     },
     {
@@ -717,14 +806,20 @@ function renderNutritionTab() {
           <button class="btn-danger" onclick="mealForm.imgDataUrl='';mealForm.imgBase64='';render()">移除</button>
         </div>` : ''}
       <div style="margin-bottom:8px;">
-        <label class="field">餐點名稱／補充說明（選填，例如：7-11 椒麻雞胸便當飯吃一半）</label>
-        <input value="${esc(mealForm.description)}" oninput="mealForm.description=this.value" placeholder="留空也可以，讓 AI 看圖辨識" />
+        <label class="field">餐點名稱／口語描述（免拍照也能純打字讓 AI 估！例：一顆司康、或合菜吃了半碗飯＋兩塊魚＋青菜）</label>
+        <input value="${esc(mealForm.description)}" oninput="mealForm.description=this.value" placeholder="拍照可留空；沒拍照直接打字就能按 AI 估算！" />
+      </div>
+      <div style="margin-bottom:8px;">
+        <div style="font-size:0.72rem;color:var(--sub);margin-bottom:4px;font-weight:700;">🍻 聚餐／合菜沒拍照？1 鍵套用粗估（誤差交給整週累計吸收）：</div>
+        <div class="row wrap" style="gap:5px;">
+          ${BANQUET_PRESETS.map((b, idx) => `<button class="pill" style="font-size:0.72rem;padding:5px 8px;" onclick="applyBanquetPreset(${idx})">${esc(b.label)}</button>`).join('')}
+        </div>
       </div>
       <div class="grid4" style="margin-bottom:8px;">
-        <div><label class="field">熱量 kcal</label><input type="number" step="any" value="${esc(mealForm.kcal)}" oninput="mealForm.kcal=this.value" placeholder="選填" /></div>
-        <div><label class="field">碳水 g</label><input type="number" step="any" value="${esc(mealForm.carbs_g)}" oninput="mealForm.carbs_g=this.value" placeholder="選填" /></div>
-        <div><label class="field">蛋白 g</label><input type="number" step="any" value="${esc(mealForm.protein_g)}" oninput="mealForm.protein_g=this.value" placeholder="選填" /></div>
-        <div><label class="field">脂肪 g</label><input type="number" step="any" value="${esc(mealForm.fat_g)}" oninput="mealForm.fat_g=this.value" placeholder="選填" /></div>
+        <div><label class="field">熱量 kcal</label><input type="number" step="any" value="${esc(mealForm.kcal)}" oninput="mealForm.kcal=this.value" placeholder="留空AI估" /></div>
+        <div><label class="field">碳水 g</label><input type="number" step="any" value="${esc(mealForm.carbs_g)}" oninput="mealForm.carbs_g=this.value" placeholder="留空AI估" /></div>
+        <div><label class="field">蛋白 g</label><input type="number" step="any" value="${esc(mealForm.protein_g)}" oninput="mealForm.protein_g=this.value" placeholder="留空AI估" /></div>
+        <div><label class="field">脂肪 g</label><input type="number" step="any" value="${esc(mealForm.fat_g)}" oninput="mealForm.fat_g=this.value" placeholder="留空AI估" /></div>
       </div>
       ${mealForm.aiItems.length ? `
         <div class="alert alert-info" style="margin-bottom:8px;font-size:0.76rem;">
@@ -733,8 +828,8 @@ function renderNutritionTab() {
           ${mealForm.notes ? `<div style="margin-top:4px;color:#0f172a;">🥗 ${esc(mealForm.notes)}</div>` : ''}
         </div>` : ''}
       <div class="row">
-        <button class="btn btn-primary" style="flex:1;" ${mealForm.estimating ? 'disabled' : ''} onclick="estimateMealWithAI()">${mealForm.estimating ? '🤖 AI 辨識中...' : '🤖 AI 看圖估營養素'}</button>
-        <button class="btn btn-ok" style="flex:1;" onclick="saveMealFromForm()">✅ 確認記帳</button>
+        <button class="btn btn-primary" style="flex:1;" ${mealForm.estimating ? 'disabled' : ''} onclick="estimateMealWithAI()">${mealForm.estimating ? '🤖 AI 估算中...' : '🤖 AI 估算（拍或打字）'}</button>
+        <button class="btn btn-ok" style="flex:1;" ${mealForm.estimating ? 'disabled' : ''} onclick="saveMealFromForm()">✅ 確認記帳</button>
       </div>
     </div>
 
@@ -882,6 +977,7 @@ function renderSettingsTab() {
     <div class="card">
       <div class="card-title"><span>🩺 系統與安裝狀態</span></div>
       <div style="font-size:0.8rem;line-height:1.65;">
+        • 手機 App 版本：<strong>${APP_BUILD_TAG}</strong><br/>
         • 安全網址與離線真 App 支援：<strong>${swOk ? '✅ 支援（可點 Chrome 選單「安裝應用程式」）' : '⚠️ 非 HTTPS（部署到 GitHub Pages 後即解鎖）'}</strong><br/>
         • 電腦資料最後匯出：<strong>${esc(lastSyncAt || '尚未同步')}</strong><br/>
         • 手機待電腦接收佇列：<strong>${phoneQueue.length} 筆</strong>

@@ -1,5 +1,5 @@
-const CACHE_NAME = 'force113-mobile-pwa-v2';
-const ASSETS = ['./', './index.html', './app.js', './manifest.webmanifest', './icon.svg'];
+const CACHE_NAME = 'force113-mobile-pwa-v9';
+const ASSETS = ['./', './index.html', './app.js', './manifest.webmanifest', './icon-192.png', './icon-512.png', './icon.svg'];
 
 self.addEventListener('install', (event) => {
   event.waitUntil(
