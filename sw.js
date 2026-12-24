@@ -1,4 +1,4 @@
-const CACHE_NAME = 'force113-mobile-pwa-v9';
+const CACHE_NAME = 'force113-mobile-pwa-v10';
 const ASSETS = ['./', './index.html', './app.js', './manifest.webmanifest', './icon-192.png', './icon-512.png', './icon.svg'];
 
 self.addEventListener('install', (event) => {

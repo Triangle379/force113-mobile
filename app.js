@@ -68,6 +68,8 @@ let activeTab = cfg.gistId && cfg.githubToken ? 'nutrition' : 'settings';
 let selectedDate = todayIso();
 let syncing = false;
 let lastSyncAt = pcState?.exported_at || '';
+let macroSliderOpen = false;
+let macroSliderDraftFat = null;
 
 function defaultMealTypeByHour() {
   const h = new Date().getHours();
@@ -279,8 +281,41 @@ async function deletePhoneOp(txId) {
   }
 }
 
+function computeMacroSliderBounds(target) {
+  if (!target) return null;
+  const targetKcal = Number(target.target_kcal || 0);
+  const prot = Number(target.protein_g || 0);
+  const curCarbs = Number(target.carbs_g || 0);
+  const curFat = Number(target.fat_g || 0);
+  const loadType = target.load_type || 'medium_carb';
+  const latestWt = Number(pcState?.body_metrics?.[0]?.weight_kg || 74);
+  const npKcal = Math.max(0, targetKcal - 4 * prot);
+  const minFat = Math.max(45, Math.round(latestWt * 0.65));
+  const floorMap = { high_carb: 300, medium_carb: 220, low_carb: 155 };
+  const rawMinC = floorMap[loadType] ?? 220;
+  const minC = curCarbs > 0 ? Math.min(rawMinC, curCarbs) : rawMinC;
+  const maxFat = Math.round(Math.max(minFat, curFat, (npKcal - 4 * minC) / 9) * 10) / 10;
+  const maxCarbs = Math.round(Math.max(0, (npKcal - 9 * minFat) / 4) * 10) / 10;
+  const effMinCarbs = Math.round(Math.max(0, (npKcal - 9 * maxFat) / 4) * 10) / 10;
+  const defFatRaw = loadType === 'high_carb' ? (targetKcal >= 2850 ? 85 : 72) : loadType === 'low_carb' ? 65 : 68;
+  const defaultFat = Math.min(maxFat, Math.max(minFat, defFatRaw));
+  return { npKcal, minFat, maxFat, minCarbs: effMinCarbs, maxCarbs, defaultFat };
+}
+
 function getDayNutrition(dateIso) {
-  const target = pcState?.targets_by_date?.[dateIso] || null;
+  const rawTarget = pcState?.targets_by_date?.[dateIso] || null;
+  let target = rawTarget ? { ...rawTarget } : null;
+  if (target) {
+    const b = computeMacroSliderBounds(target);
+    for (const op of phoneQueue) {
+      if (op.action_type === 'macro_split' && op.payload?.target_date === dateIso && b) {
+        const chosenFat = op.payload.reset_default ? b.defaultFat : Number(op.payload.fat_g);
+        const clamped = Math.round(Math.min(b.maxFat, Math.max(b.minFat, chosenFat)) * 10) / 10;
+        target.fat_g = clamped;
+        target.carbs_g = Math.round(Math.max(0, (b.npKcal - 9 * clamped) / 4) * 10) / 10;
+      }
+    }
+  }
   const pcMeals = (pcState?.meals_by_date?.[dateIso] || []).map((m) => ({ ...m, _source: 'pc' }));
   const phMeals = [];
   for (const op of phoneQueue) {
@@ -620,7 +655,33 @@ async function confirmPresetLog() {
   );
 }
 
-// --- Hydration & Weight ---
+// --- Hydration, Macro Split & Weight ---
+function onMacroSliderInput(val, consumedC, consumedF) {
+  const fat = parseFloat(val);
+  macroSliderDraftFat = fat;
+  const nut = getDayNutrition(selectedDate);
+  const b = computeMacroSliderBounds(nut.target);
+  if (!b) return;
+  const carbs = Math.round(Math.max(0, (b.npKcal - 9 * fat) / 4) * 10) / 10;
+  const remC = Math.round((carbs - consumedC) * 10) / 10;
+  const remF = Math.round((fat - consumedF) * 10) / 10;
+  const elC = document.getElementById('msPreviewC');
+  const elF = document.getElementById('msPreviewF');
+  if (elC) elC.textContent = `🍚 碳水 ${carbs}g（剩 ${remC}g）`;
+  if (elF) elF.textContent = `🥑 脂肪 ${fat}g（剩 ${remF}g）`;
+}
+
+async function applyMobileMacroSplit(resetDefault = false) {
+  const nut = getDayNutrition(selectedDate);
+  if (!nut.target) return;
+  const b = computeMacroSliderBounds(nut.target);
+  if (!b) return;
+  const chosenFat = resetDefault ? b.defaultFat : (macroSliderDraftFat ?? nut.target.fat_g);
+  const clamped = Math.round(Math.min(b.maxFat, Math.max(b.minFat, chosenFat)) * 10) / 10;
+  macroSliderDraftFat = clamped;
+  await addPhoneOp('macro_split', { target_date: selectedDate, fat_g: clamped, reset_default: resetDefault }, null);
+}
+
 async function logHydration(deltaMl, deltaElec) {
   await addPhoneOp('hydration_delta', { hydration_date: selectedDate, delta_ml: deltaMl, delta_electrolyte: deltaElec }, null);
 }
@@ -776,6 +837,37 @@ function renderNutritionTab() {
       ${renderBar('🍚 碳水', nut.consumed.carbs_g, t?.carbs_g, 'g', '#0ea5e9')}
       ${renderBar('🍗 蛋白', nut.consumed.protein_g, t?.protein_g, 'g', '#16a34a')}
       ${renderBar('🥑 脂肪上限', nut.consumed.fat_g, t?.fat_g, 'g', fatPct >= 0.8 ? '#f59e0b' : '#64748b')}
+
+      ${t ? (() => {
+        const b = computeMacroSliderBounds(t);
+        const curFat = Math.min(b.maxFat, Math.max(b.minFat, macroSliderDraftFat ?? t.fat_g));
+        const prevC = Math.round(Math.max(0, (b.npKcal - 9 * curFat) / 4) * 10) / 10;
+        const remC = Math.round((prevC - nut.consumed.carbs_g) * 10) / 10;
+        const remF = Math.round((curFat - nut.consumed.fat_g) * 10) / 10;
+        return `
+          <div style="margin-top:8px;padding-top:8px;border-top:1px dashed var(--border);">
+            <div class="row wrap" style="justify-content:space-between;">
+              <button class="pill" style="font-size:0.74rem;" onclick="macroSliderOpen=!macroSliderOpen;macroSliderDraftFat=null;render()">🎚️ 碳水 ⇄ 脂肪互換（${macroSliderOpen ? '收合' : '微調'}）</button>
+              <span style="font-size:0.7rem;color:var(--sub);">🔒 鎖定 ${t.target_kcal} kcal · P ${t.protein_g}g</span>
+            </div>
+            ${macroSliderOpen ? `
+              <div style="margin-top:8px;background:var(--muted);padding:9px 10px;border-radius:10px;font-size:0.76rem;">
+                <div class="row" style="justify-content:space-between;font-weight:800;margin-bottom:4px;">
+                  <span id="msPreviewC" style="color:#0284c7;">🍚 碳水 ${prevC}g（剩 ${remC}g）</span>
+                  <span id="msPreviewF" style="color:#4f46e5;">🥑 脂肪 ${curFat}g（剩 ${remF}g）</span>
+                </div>
+                <input type="range" min="${b.minFat}" max="${b.maxFat}" step="1" value="${curFat}" oninput="onMacroSliderInput(this.value,${nut.consumed.carbs_g},${nut.consumed.fat_g})" style="width:100%;accent-color:#0284c7;" />
+                <div class="row" style="justify-content:space-between;font-size:0.68rem;color:var(--sub);margin-top:2px;">
+                  <span>⬅️ 高碳低脂（脂保底 ${b.minFat}g）</span>
+                  <span>外食緩衝（碳保底 ${b.minCarbs}g）➡️</span>
+                </div>
+                <div class="row" style="margin-top:8px;">
+                  <button class="btn btn-primary" style="flex:1;padding:7px 10px;font-size:0.78rem;" onclick="applyMobileMacroSplit(false)">✅ 套用為今日目標</button>
+                  <button class="btn btn-sub" style="padding:7px 10px;font-size:0.74rem;" onclick="applyMobileMacroSplit(true)">↩️ 預設</button>
+                </div>
+              </div>` : ''}
+          </div>`;
+      })() : ''}
 
       ${fatPct > 1 ? `<div class="alert alert-warn" style="margin-top:6px;">⚠️ 今日脂肪已達上限！下一餐建議切回 0 油或極低脂（雞胸肉、無糖豆漿、白飯、燙青菜）。</div>` : ''}
 
